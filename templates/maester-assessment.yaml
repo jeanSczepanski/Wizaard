@@ -1,0 +1,330 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Optional offline Maester VBR assessment on an existing Windows instance.
+  Synthetic/offline validation only; no live AWS/Veeam end-to-end testing.
+Parameters:
+  EnvironmentName:
+    Type: String
+    AllowedPattern: '^[a-z0-9-]{1,32}$'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+  EndpointSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  InstanceId:
+    Type: String
+    AllowedPattern: '^i-[a-f0-9]+$'
+  InstanceRoleName:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9_+=,.@-]+$'
+  BundleBucket:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+  BundleKey:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9][A-Za-z0-9/_.-]*$'
+  BundleSha256:
+    Type: String
+    AllowedPattern: '^[a-fA-F0-9]{64}$'
+  Mode:
+    Type: String
+    Default: Recurring
+    AllowedValues: [Once, Recurring]
+  Schedule:
+    Type: String
+    Default: 'cron(0 2 * * ? *)'
+    AllowedPattern: '^cron\([A-Za-z0-9*?,/# L-]+\)$'
+  Endpoint:
+    Type: String
+    Default: 'https://localhost'
+    AllowedPattern: '^https://[A-Za-z0-9.\[\]:-]+$'
+  ExistingSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:[a-z-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$'
+  SecretKmsKeyArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:[a-z-]+:kms:[a-z0-9-]+:[0-9]{12}:key/[a-fA-F0-9-]+$'
+  ReportBucket:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+  ReportPrefix:
+    Type: String
+    Default: maester-vbr
+    AllowedPattern: '^[A-Za-z0-9][A-Za-z0-9/_-]*$'
+  LocalAccountName:
+    Type: String
+    Default: maester-vbr
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_-]{0,19}$'
+  RotationEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  RotationDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 90
+  AllowLoopbackFallback:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+Conditions:
+  CreateSecret: !Equals [!Ref ExistingSecretArn, '']
+  HasSecretKey: !Not [!Equals [!Ref SecretKmsKeyArn, '']]
+  Rotate: !Equals [!Ref RotationEnabled, 'true']
+  RunOnce: !Equals [!Ref Mode, Once]
+Resources:
+  CredentialSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: CreateSecret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Manually seed the approved VBR application or dedicated local identity after installation.
+      KmsKeyId: !If [HasSecretKey, !Ref SecretKmsKeyArn, !Ref AWS::NoValue]
+      SecretString: '{"authentication":"Unconfigured","username":"","password":""}'
+      Tags:
+        - Key: Application
+          Value: MaesterVBR
+  SecretsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.secretsmanager
+      VpcEndpointType: Interface
+      SubnetIds: [!Ref SubnetId]
+      SecurityGroupIds: [!Ref EndpointSecurityGroupId]
+      PrivateDnsEnabled: true
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${InstanceRoleName}
+            Action: [secretsmanager:GetSecretValue, secretsmanager:DescribeSecret]
+            Resource: !If [CreateSecret, !Ref CredentialSecret, !Ref ExistingSecretArn]
+          - !If
+            - Rotate
+            - Effect: Allow
+              Principal:
+                AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${InstanceRoleName}
+              Action: [secretsmanager:PutSecretValue, secretsmanager:UpdateSecretVersionStage]
+              Resource: !If [CreateSecret, !Ref CredentialSecret, !Ref ExistingSecretArn]
+            - !Ref AWS::NoValue
+          - !If
+            - Rotate
+            - Effect: Allow
+              Principal:
+                AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${InstanceRoleName}
+              Action: secretsmanager:GetRandomPassword
+              Resource: '*'
+            - !Ref AWS::NoValue
+  AssessmentAccess:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub ${EnvironmentName}-maester-assessment
+      Roles: [!Ref InstanceRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [secretsmanager:GetSecretValue, secretsmanager:DescribeSecret]
+            Resource: !If [CreateSecret, !Ref CredentialSecret, !Ref ExistingSecretArn]
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub arn:${AWS::Partition}:s3:::${BundleBucket}/${BundleKey}
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub arn:${AWS::Partition}:s3:::${ReportBucket}/${ReportPrefix}/*
+          - !If
+            - HasSecretKey
+            - Effect: Allow
+              Action: kms:Decrypt
+              Resource: !Ref SecretKmsKeyArn
+              Condition:
+                StringEquals:
+                  kms:ViaService: !Sub secretsmanager.${AWS::Region}.${AWS::URLSuffix}
+            - !Ref AWS::NoValue
+  RotationAccess:
+    Type: AWS::IAM::Policy
+    Condition: Rotate
+    Properties:
+      PolicyName: !Sub ${EnvironmentName}-maester-rotation
+      Roles: [!Ref InstanceRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [secretsmanager:PutSecretValue, secretsmanager:UpdateSecretVersionStage]
+            Resource: !If [CreateSecret, !Ref CredentialSecret, !Ref ExistingSecretArn]
+          - Effect: Allow
+            Action: secretsmanager:GetRandomPassword
+            Resource: '*'
+          - !If
+            - HasSecretKey
+            - Effect: Allow
+              Action: kms:GenerateDataKey
+              Resource: !Ref SecretKmsKeyArn
+              Condition:
+                StringEquals:
+                  kms:ViaService: !Sub secretsmanager.${AWS::Region}.${AWS::URLSuffix}
+            - !Ref AWS::NoValue
+  AssessmentDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      UpdateMethod: NewVersion
+      Content:
+        schemaVersion: '2.2'
+        description: Install a reviewed offline bundle, then execute an isolated PS7 assessment or rotator.
+        parameters:
+          Operation:
+            type: String
+            default: Assessment
+            allowedValues: [Provision, Assessment, Rotation]
+            interpolationType: ENV_VAR
+        mainSteps:
+          - action: aws:runPowerShellScript
+            name: RunOfflineAssessment
+            precondition:
+              StringEquals: [platformType, Windows]
+            inputs:
+              timeoutSeconds: '2400'
+              runCommand:
+                - !Sub
+                  - |
+                    $ErrorActionPreference = 'Stop'
+                    $base = 'C:\ProgramData\WizaardAssessment'
+                    $root = "$base\releases\${BundleSha256}"
+                    $state = "$base\state"
+                    $aws = 'C:\Program Files\Amazon\AWSCLIV2\aws.exe'
+                    if (-not (Test-Path $aws)) { Write-Output 'NotReady: bootstrap AWS CLI pending'; exit 0 }
+                    $lock = New-Object System.Threading.Mutex($false, 'Global\WizaardAssessmentInstall')
+                    $owned = $false
+                    $process = $null
+                    try {
+                      try { $owned = $lock.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
+                      if (-not $owned) { Write-Output 'InstallBusy'; exit 0 }
+                      New-Item -ItemType Directory -Path $base -Force | Out-Null
+                      $acl = New-Object System.Security.AccessControl.DirectorySecurity
+                      $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')))
+                      $acl.SetAccessRuleProtection($true, $false)
+                      foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+                        $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+                        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+                        $acl.AddAccessRule($rule)
+                      }
+                      Set-Acl -LiteralPath $base -AclObject $acl
+                      if (-not (Test-Path "$root\installed.txt")) {
+                        $zip = "$base\bundle.zip"
+                        & $aws s3 cp 's3://${BundleBucket}/${BundleKey}' $zip --region '${AWS::Region}' --no-progress *> $null
+                        if ($LASTEXITCODE -ne 0) { throw 'Bundle download failed' }
+                        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '${BundleSha256}') { throw 'Bundle checksum mismatch' }
+                        New-Item -ItemType Directory -Path $root -Force | Out-Null
+                        Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
+                        $msi = "$root\PowerShell.msi"
+                        if ((Get-AuthenticodeSignature $msi).Status -ne 'Valid') { throw 'PowerShell MSI signature invalid' }
+                        $pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe'
+                        $compatible = $false
+                        if (Test-Path $pwsh) {
+                          $compatible = [version](Get-Item $pwsh).VersionInfo.ProductVersion.Split(' ')[0] -ge [version]'7.4'
+                        }
+                        if (-not $compatible) {
+                          $installer = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -PassThru
+                          $null = $installer.Handle
+                          try {
+                            if (-not $installer.WaitForExit(300000)) { throw 'PowerShell installation timeout' }
+                            if ($null -eq $installer.ExitCode -or $installer.ExitCode -notin 0,3010) { throw 'PowerShell install failed' }
+                          } finally { if (-not $installer.HasExited) { $installer.Kill() }; $installer.Dispose() }
+                        }
+                        & powershell.exe -NoProfile -NonInteractive -File "$root\scripts\Initialize-Certificate.ps1" -StatePath $state *> $null
+                        if ($LASTEXITCODE -ne 0) { throw 'Certificate initialization failed' }
+                        '${BundleSha256}' | Set-Content "$root\installed.txt"
+                        Remove-Item -LiteralPath $zip -Force
+                      }
+                      $config = [ordered]@{
+                        InstanceId = '${InstanceId}'; Region = '${AWS::Region}'; Mode = '${Mode}'
+                        Endpoint = '${Endpoint}'; SecretArn = '${SecretArn}'
+                        ReportBucket = '${ReportBucket}'; ReportPrefix = '${ReportPrefix}'
+                        BundleSha256 = '${BundleSha256}'; Schedule = '${Schedule}'; StatePath = $state
+                        RotationEnabled = '${RotationEnabled}'; RotationDays = ${RotationDays}
+                        LocalAccountName = '${LocalAccountName}'; AllowLoopbackFallback = '${AllowLoopbackFallback}'
+                      }
+                      $config | ConvertTo-Json | Set-Content "$root\config.json" -Encoding UTF8
+                      $operation = $env:SSM_Operation
+                      if ($operation -eq 'Provision') { Write-Output 'Provisioned: complete manual Veeam installation and identity setup'; exit 0 }
+                      elseif ($operation -eq 'Assessment') { $script = 'Invoke-Assessment.ps1' }
+                      elseif ($operation -eq 'Rotation') { $script = 'Invoke-Rotation.ps1' }
+                      else { throw 'SSM Agent must support ENV_VAR interpolation (3.3.2746.0+)' }
+                      $process = Start-Process 'C:\Program Files\PowerShell\7\pwsh.exe' -ArgumentList "-NoProfile -NonInteractive -File `"$root\scripts\$script`" -ConfigPath `"$root\config.json`"" -PassThru -NoNewWindow
+                      # Cache the handle before exit (Windows PowerShell 5.1 Start-Process quirk).
+                      $null = $process.Handle
+                      if (-not $process.WaitForExit(1800000)) { throw 'Runner timeout' }
+                      if ($null -eq $process.ExitCode) { throw 'Runner exit code unavailable' }
+                      exit $process.ExitCode
+                    } catch {
+                      Write-Output 'ExecutionError: offline bootstrap or runner failed; no secret payloads are logged.'
+                      exit 1
+                    } finally {
+                      if ($process) {
+                        if (-not $process.HasExited) { & taskkill.exe /PID $process.Id /T /F *> $null }
+                        $process.Dispose()
+                      }
+                      if ($owned) { $lock.ReleaseMutex() }
+                      $lock.Dispose()
+                    }
+                  - SecretArn: !If [CreateSecret, !Ref CredentialSecret, !Ref ExistingSecretArn]
+  ProvisionAssociation:
+    Type: AWS::SSM::Association
+    DependsOn: [SecretsEndpoint, AssessmentAccess]
+    Properties:
+      Name: !Ref AssessmentDocument
+      DocumentVersion: '$LATEST'
+      Parameters:
+        Operation: [Provision]
+      Targets:
+        - Key: InstanceIds
+          Values: [!Ref InstanceId]
+      # Retry a bootstrap race; after installation this only refreshes nonsecret config.
+      ScheduleExpression: 'rate(30 minutes)'
+      MaxConcurrency: '1'
+      MaxErrors: '1'
+  AssessmentAssociation:
+    Type: AWS::SSM::Association
+    DependsOn: [SecretsEndpoint, AssessmentAccess]
+    Properties:
+      Name: !Ref AssessmentDocument
+      DocumentVersion: '$LATEST'
+      Parameters:
+        Operation: [Assessment]
+      Targets:
+        - Key: InstanceIds
+          Values: [!Ref InstanceId]
+      ScheduleExpression: !If [RunOnce, 'rate(30 minutes)', !Ref Schedule]
+      ApplyOnlyAtCronInterval: !If [RunOnce, false, true]
+      MaxConcurrency: '1'
+      MaxErrors: '1'
+  RotationAssociation:
+    Type: AWS::SSM::Association
+    Condition: Rotate
+    DependsOn: [SecretsEndpoint, RotationAccess]
+    Properties:
+      Name: !Ref AssessmentDocument
+      DocumentVersion: '$LATEST'
+      Parameters:
+        Operation: [Rotation]
+      Targets:
+        - Key: InstanceIds
+          Values: [!Ref InstanceId]
+      ScheduleExpression: 'cron(0 3 * * ? *)'
+      ApplyOnlyAtCronInterval: true
+      MaxConcurrency: '1'
+      MaxErrors: '1'
+Outputs:
+  CredentialSecretArn:
+    Value: !If [CreateSecret, !Ref CredentialSecret, !Ref ExistingSecretArn]
+  AssessmentDocumentName:
+    Value: !Ref AssessmentDocument

@@ -98,7 +98,94 @@ Parameters:
       Example - arn:aws:kms:us-east-2:123456789012:key/12345678-1234-1234-1234-123456789012
       Leave blank if using SSE-S3 or if VeeamRepositoryBucketName is blank.
 
+  AssessmentEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable offline Maester assessment provisioning (opt out with false).
+  AssessmentTemplateUrl:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https://[A-Za-z0-9.-]+/[A-Za-z0-9/_.-]+$'
+    Description: HTTPS S3 URL of the staged templates/maester-assessment.yaml nested template.
+  AssessmentBundleKey:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[A-Za-z0-9][A-Za-z0-9/_.-]*$'
+    Description: Reviewed offline ZIP object key in S3BucketName.
+  AssessmentBundleSha256:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-fA-F0-9]{64}$'
+    Description: Trusted SHA256 of the offline ZIP (not downloaded from the same mutable object).
+  AssessmentMode:
+    Type: String
+    Default: Recurring
+    AllowedValues: [Once, Recurring]
+  AssessmentSchedule:
+    Type: String
+    Default: 'cron(0 2 * * ? *)'
+    AllowedPattern: '^cron\([A-Za-z0-9*?,/# L-]+\)$'
+    Description: SSM association-compatible AWS cron, UTC. Default daily 02:00 UTC.
+  AssessmentEndpoint:
+    Type: String
+    Default: 'https://localhost'
+    AllowedPattern: '^https://[A-Za-z0-9.\[\]:-]+$'
+    Description: VBR REST HTTPS origin; use configured port (443 or 9419), no API path.
+  AssessmentSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:[a-z-]+:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$'
+    Description: Existing same-region secret; blank creates a retained unseeded secret for post-install setup.
+  AssessmentSecretKmsKeyArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:[a-z-]+:kms:[a-z0-9-]+:[0-9]{12}:key/[a-fA-F0-9-]+$'
+    Description: Optional customer-managed key for the assessment secret (including an existing secret).
+  AssessmentReportBucket:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Existing private same-region report bucket using SSE-S3; no notifications are created.
+  AssessmentReportPrefix:
+    Type: String
+    Default: maester-vbr
+    AllowedPattern: '^[A-Za-z0-9][A-Za-z0-9/_-]*$'
+  AssessmentLocalAccountName:
+    Type: String
+    Default: maester-vbr
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_-]{0,19}$'
+  AssessmentRotationEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable rotation permissions/checks only after operator recovery validation; also requires a local approval marker.
+  AssessmentRotationDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 90
+  AssessmentAllowLoopbackFallback:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Permit TLS certificate bypass only for verified loopback after strict TLS fails. Remote origins remain strict.
+
+Rules:
+  AssessmentStagingRequired:
+    RuleCondition: !Equals [!Ref AssessmentEnabled, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AssessmentTemplateUrl, '']]
+        AssertDescription: Stage the nested assessment template or opt out.
+      - Assert: !Not [!Equals [!Ref AssessmentBundleKey, '']]
+        AssertDescription: Supply the approved offline bundle key or opt out.
+      - Assert: !Not [!Equals [!Ref AssessmentBundleSha256, '']]
+        AssertDescription: Supply the trusted offline bundle SHA256 or opt out.
+      - Assert: !Not [!Equals [!Ref AssessmentReportBucket, '']]
+        AssertDescription: Supply a private report bucket or opt out.
+
 Conditions:
+  HasAssessment: !Equals [!Ref AssessmentEnabled, 'true']
   HasRepositoryBucket: !Not [!Equals [!Ref VeeamRepositoryBucketName, ""]]
   HasRepositoryKmsKey: !Not [!Equals [!Ref VeeamRepositoryKmsKeyArn, ""]]
 
@@ -240,6 +327,14 @@ Resources:
               - arn:aws:s3:::aws-cli
               - arn:aws:s3:::aws-cli/*
           - !If
+            - HasAssessment
+            - Sid: AllowAssessmentReports
+              Effect: Allow
+              Principal: '*'
+              Action: s3:PutObject
+              Resource: !Sub arn:${AWS::Partition}:s3:::${AssessmentReportBucket}/${AssessmentReportPrefix}/*
+            - !Ref AWS::NoValue
+          - !If
             - HasRepositoryBucket
             - Sid: AllowRepositoryBucket
               Effect: Allow
@@ -332,7 +427,6 @@ Resources:
                 Effect: Allow
                 Action:
                   - s3:GetObject
-                  - s3:HeadObject
                 Resource:
                   - !Sub arn:aws:s3:::${S3BucketName}/*
         - !If
@@ -398,9 +492,6 @@ Resources:
             Throughput: 125
             DeleteOnTermination: true
             Encrypted: true
-            Tags:
-              - Key: Name
-                Value: !Sub ${EnvironmentName}-root-volume
 
         - DeviceName: /dev/xvdf
           Ebs:
@@ -410,9 +501,6 @@ Resources:
             Throughput: 125
             DeleteOnTermination: true
             Encrypted: true
-            Tags:
-              - Key: Name
-                Value: !Sub ${EnvironmentName}-data-volume
 
       Tags:
         - Key: Name
@@ -527,7 +615,10 @@ Resources:
             - |
               $isoDest = "D:\Veeam\ISO\VeeamDataPlatformPremium_v13.1.iso"
               $licDest = "D:\Veeam\License\veeam_license.lic"
-              $region  = (Invoke-RestMethod -Uri "http://169.254.169.254/latest/meta-data/placement/region" -UseBasicParsing)
+            - "              $region = '"
+            - !Ref AWS::Region
+            - "'\n"
+            - |
               Write-Log "Region: $region"
               Write-Log "ISO URL: $isoS3"
               Write-Log "LIC URL: $licS3"
@@ -577,7 +668,47 @@ Resources:
               Write-Log "=== Veeam Bootstrap Complete ==="
               </powershell>
 
+  MaesterAssessment:
+    Type: AWS::CloudFormation::Stack
+    Condition: HasAssessment
+    Metadata:
+      cfn-lint:
+        config:
+          # AssessmentStagingRequired rejects an empty URL whenever this conditional stack exists.
+          ignore_checks: [W1030]
+    DependsOn: [S3GatewayEndpoint, SSMEndpoint, SSMMessagesEndpoint, InstanceSecurityGroupEgressEndpoints]
+    Properties:
+      TemplateURL: !Ref AssessmentTemplateUrl
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        VpcId: !Ref VPC
+        SubnetId: !Ref PrivateSubnet
+        EndpointSecurityGroupId: !Ref EndpointSecurityGroup
+        InstanceId: !Ref VeeamServer
+        InstanceRoleName: !Ref InstanceRole
+        BundleBucket: !Ref S3BucketName
+        BundleKey: !Ref AssessmentBundleKey
+        BundleSha256: !Ref AssessmentBundleSha256
+        Mode: !Ref AssessmentMode
+        Schedule: !Ref AssessmentSchedule
+        Endpoint: !Ref AssessmentEndpoint
+        ExistingSecretArn: !Ref AssessmentSecretArn
+        SecretKmsKeyArn: !Ref AssessmentSecretKmsKeyArn
+        ReportBucket: !Ref AssessmentReportBucket
+        ReportPrefix: !Ref AssessmentReportPrefix
+        LocalAccountName: !Ref AssessmentLocalAccountName
+        RotationEnabled: !Ref AssessmentRotationEnabled
+        RotationDays: !Ref AssessmentRotationDays
+        AllowLoopbackFallback: !Ref AssessmentAllowLoopbackFallback
+
 Outputs:
+  AssessmentCredentialSecretArn:
+    Condition: HasAssessment
+    Description: Seed this secret after manual Veeam identity setup; never put secrets in template parameters.
+    Value: !GetAtt MaesterAssessment.Outputs.CredentialSecretArn
+  AssessmentDocumentName:
+    Condition: HasAssessment
+    Value: !GetAtt MaesterAssessment.Outputs.AssessmentDocumentName
 
   VpcId:
     Description: VPC ID
