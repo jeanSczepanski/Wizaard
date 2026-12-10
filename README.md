@@ -2,6 +2,19 @@
 
 Automated deployment of **Veeam Data Platform Premium v13** on **Windows Server 2025** in AWS with an isolated network (SSM only).
 
+## Optional Maester VBR assessment
+
+The current template supports an offline [Maester VBR assessment](docs/Maester_Assessment.md),
+enabled by default and scheduled daily at **02:00 UTC**, or once after manual
+Veeam installation. Stage the nested template and reviewed dependency bundle,
+provide a private report bucket, and configure the approved Veeam identity in
+Secrets Manager. Set `AssessmentEnabled=false` to deploy without this add-on.
+
+**Validation limitation:** end-to-end testing is not possible in the current
+development environment. All commits for this integration are supported only
+by synthetic/offline checks, where executed—not live AWS/Veeam testing.
+Certificate binding, authentication, rotation, and uploads remain unverified end to end.
+
 ## 📋 What is this template?
 
 A **production-ready** CloudFormation template that:
